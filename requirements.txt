@@ -1,0 +1,2 @@
+# The service uses only the Python 3.11 standard library (http.server,
+# threading, hashlib, codecs, json, ...).  No third-party packages required.

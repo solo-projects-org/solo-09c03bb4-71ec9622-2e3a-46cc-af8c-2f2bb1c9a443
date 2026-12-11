@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+data/
+.workspace/
+/tmp/
+.DS_Store

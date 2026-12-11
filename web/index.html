@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>流式编辑台 · Streaming Edit</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">‹ed›</span>
+      <div>
+        <h1>流式编辑台</h1>
+        <p class="subtitle">智能体指令流 · 跨块解析 · 快照合入 · 冲突 409</p>
+      </div>
+    </div>
+    <div class="top-meta">
+      <span id="health-dot" class="dot dot-ok" title="服务健康"></span>
+      <span class="meta-item" id="metrics-rss" data-testid="metrics-rss">RSS -- MiB</span>
+      <span class="meta-item" id="metrics-sessions">流 --</span>
+      <button class="btn btn-ghost" id="example-btn" data-testid="example-btn" type="button">载入规格示例</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ===================== 工作区文件 ===================== -->
+    <section class="card panel-files" aria-label="工作区文件">
+      <div class="card-head">
+        <h2>工作区文件 <span class="hint">UTF-8 · 单文件 ≤ 256 KiB</span></h2>
+        <div class="head-actions">
+          <button class="btn btn-ghost btn-sm" id="files-refresh-btn" type="button">刷新</button>
+          <button class="btn btn-primary btn-sm" id="file-new-btn" data-testid="file-new-btn" type="button">＋ 新建</button>
+        </div>
+      </div>
+
+      <div class="file-list" id="file-list" data-testid="file-list"></div>
+
+      <div class="editor" id="file-editor" hidden>
+        <div class="editor-title" id="editor-title">编辑文件</div>
+        <label class="field">
+          <span>路径（相对工作区，如 <code>src/a.txt</code>）</span>
+          <input id="file-path-input" data-testid="file-path-input" type="text" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>内容（UTF-8 文本）<em id="file-size-hint" class="size-hint">0 字节</em></span>
+          <textarea id="file-content-input" data-testid="file-content-input" rows="12" spellcheck="false"></textarea>
+        </label>
+        <div class="editor-actions">
+          <button class="btn btn-primary" id="file-save-btn" data-testid="file-save-btn" type="button">保存写回</button>
+          <button class="btn btn-ghost" id="file-cancel-edit-btn" type="button">取消</button>
+          <span class="inline-msg" id="file-msg"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== 流式编辑 ===================== -->
+    <section class="card panel-stream" aria-label="流式编辑">
+      <div class="card-head">
+        <h2>编辑指令流</h2>
+        <div class="head-actions">
+          <button class="btn btn-primary" id="stream-open-btn" data-testid="stream-open-btn" type="button">① 开流（锁快照）</button>
+          <button class="btn btn-ghost" id="stream-query-btn" data-testid="stream-query-btn" type="button" disabled>查在途</button>
+          <button class="btn btn-success" id="stream-merge-btn" data-testid="stream-merge-btn" type="button" disabled>④ 合入</button>
+          <button class="btn btn-danger" id="stream-cancel-btn" data-testid="stream-cancel-btn" type="button" disabled>取消流</button>
+        </div>
+      </div>
+
+      <div class="stream-idbar">
+        <span class="stream-id" id="stream-id" data-testid="stream-id">尚未开流</span>
+        <span class="status-pill status-idle" id="stream-status-pill" data-testid="stream-status">idle</span>
+        <span class="inline-msg" id="stream-msg"></span>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat"><label>已收字节</label><strong id="stat-bytes" data-testid="stat-bytes">0</strong></div>
+        <div class="stat stat-explain"><label>说明字节（外层）</label><strong id="stat-explain" data-testid="stat-explain-bytes">0</strong></div>
+        <div class="stat"><label>&lt;ed&gt; 块</label><strong id="stat-blocks" data-testid="stat-blocks">0</strong></div>
+        <div class="stat stat-ok"><label>成功项</label><strong id="stat-ok" data-testid="stat-items-ok">0</strong></div>
+        <div class="stat stat-bad"><label>拒绝/坏项</label><strong id="stat-rej" data-testid="stat-items-rejected">0</strong></div>
+        <div class="stat stat-fatal"><label>流级作废</label><strong id="stat-fatal" data-testid="stat-fatal">—</strong></div>
+      </div>
+
+      <div class="push-box">
+        <label class="field">
+          <span>② 推字节 —— 粘贴智能体回传的原始流（可含散落 <code>&lt;</code> 与说明文字）</span>
+          <textarea id="stream-payload" data-testid="stream-payload" rows="5" spellcheck="false"
+            placeholder="例如：&lt;&lt;ed&gt;&lt;p&gt;a&lt;/p&gt;&lt;o&gt;&amp;lt;&lt;/o&gt;&lt;n&gt;-&lt;/n&gt;&lt;/ed&gt;"></textarea>
+        </label>
+        <div class="push-actions">
+          <button class="btn btn-primary" id="push-whole-btn" data-testid="push-whole-btn" type="button" disabled>整块推送</button>
+          <label class="split-label">
+            任意字节切分：每片
+            <input id="split-size" data-testid="split-size" type="number" min="1" max="65536" value="4" />
+            字节
+          </label>
+          <button class="btn btn-warn" id="push-split-btn" data-testid="push-split-btn" type="button" disabled>切片推送</button>
+          <button class="btn btn-ghost" id="push-random-btn" type="button" disabled>随机切片</button>
+          <span class="inline-msg" id="push-msg"></span>
+        </div>
+        <progress id="push-progress" value="0" max="100" hidden></progress>
+      </div>
+
+      <div id="result-banner" class="banner" hidden data-testid="result-banner"></div>
+
+      <div class="items-wrap">
+        <div class="items-head">
+          <h3>③ 在途条目 / 结果明细</h3>
+          <button class="btn btn-ghost btn-sm" id="items-refresh-btn" type="button">刷新明细</button>
+        </div>
+        <div class="table-scroll">
+          <table class="items-table" id="items-table" data-testid="items-table">
+            <thead>
+              <tr><th>#</th><th>状态</th><th>文件 p</th><th>原因</th><th>详情 / 位置</th></tr>
+            </thead>
+            <tbody id="items-tbody">
+              <tr class="empty-row"><td colspan="5">开流并推送后，每个 &lt;ed&gt; 块对应一条记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <details class="protocol">
+        <summary>协议与边界规则（点击展开）</summary>
+        <div class="protocol-body">
+          <p>指令形如 <code>&lt;ed&gt;&lt;p&gt;路径&lt;/p&gt;&lt;o&gt;旧串&lt;/o&gt;&lt;n&gt;新串&lt;/n&gt;&lt;/ed&gt;</code>。</p>
+          <ul>
+            <li><code>&lt;ed&gt;</code> 至 <code>&lt;/ed&gt;</code> 之外的所有字节（含散落的 <code>&lt;</code>）只计入<strong>说明字节</strong>。</li>
+            <li>体内原始字节 ≤ 64 KiB；超限则跳到本块闭合，只记 <strong>1 个坏项</strong>，后续块继续解析。</li>
+            <li>三个字段无重名，字段间仅允许空白；实体单遍解码 5 种：<code>&amp;lt; &amp;gt; &amp;amp; &amp;quot; &amp;apos;</code>。</li>
+            <li>沙箱中 p 存在、o 非空且<strong>唯一匹配起点</strong>、替换 n 后 ≤ 256 KiB 才改沙箱；否则仅拒该项并记因。</li>
+            <li>流中坏 UTF-8 或收尾时仍有未闭合 <code>&lt;ed&gt;</code>：整流作废，不产生合入。</li>
+            <li>合入只校验本流改过的文件：与开流快照一致则原子写回；任一已变返回 <code>409</code> 并列出冲突文件，工作区保持原态。</li>
+            <li>任意字节切分（含劈开多字节 UTF-8 与标签）与整块结果完全一致。</li>
+          </ul>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>GSB Streaming Edit · Python stdlib + 原生前端 · Docker Compose 一键启动</span>
+    <span id="api-link"><a href="/api" target="_blank">GET /api 接口索引</a> · <a href="/healthz" target="_blank">/healthz</a></span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

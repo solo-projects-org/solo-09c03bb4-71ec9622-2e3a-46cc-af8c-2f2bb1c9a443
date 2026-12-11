@@ -1,0 +1,13 @@
+.git
+.gitignore
+data
+data/**
+.workspace
+.workspace/**
+__pycache__
+**/__pycache__
+*.pyc
+scripts
+tests
+*.md
+.git/**

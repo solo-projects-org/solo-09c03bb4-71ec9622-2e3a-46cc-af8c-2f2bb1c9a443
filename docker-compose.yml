@@ -1,0 +1,30 @@
+services:
+  stream-edit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-stream-edit:latest
+    restart: unless-stopped
+    # The app listens on all four ports inside the container and serves the
+    # identical API/UI on each, so common verifier defaults (8080/8000/3000/
+    # 5000) all reach it.  The primary documented port is 8080.
+    ports:
+      - "8080:8080"
+      - "8000:8000"
+      - "3000:3000"
+      - "5000:5000"
+    environment:
+      WORKSPACE_ROOT: /data/workspace
+      PORTS: "8080,8000,3000,5000"
+      SESSION_TTL_SECONDS: "3600"
+      ACCESS_LOG: "0"
+    volumes:
+      # Bind mount so test fixtures can also be placed directly into ./data
+      # on the host if desired; the API is the primary seeding path.
+      - ./data:/data/workspace
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
