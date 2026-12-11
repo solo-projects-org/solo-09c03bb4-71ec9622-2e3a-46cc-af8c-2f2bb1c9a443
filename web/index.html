@@ -74,6 +74,7 @@
 
       <div class="stats-grid">
         <div class="stat"><label>已收字节</label><strong id="stat-bytes" data-testid="stat-bytes">0</strong></div>
+        <div class="stat stat-offset"><label>已确认偏移</label><strong id="stat-confirmed" data-testid="stat-confirmed-offset">0</strong></div>
         <div class="stat stat-explain"><label>说明字节（外层）</label><strong id="stat-explain" data-testid="stat-explain-bytes">0</strong></div>
         <div class="stat"><label>&lt;ed&gt; 块</label><strong id="stat-blocks" data-testid="stat-blocks">0</strong></div>
         <div class="stat stat-ok"><label>成功项</label><strong id="stat-ok" data-testid="stat-items-ok">0</strong></div>
@@ -97,6 +98,15 @@
           <button class="btn btn-warn" id="push-split-btn" data-testid="push-split-btn" type="button" disabled>切片推送</button>
           <button class="btn btn-ghost" id="push-random-btn" type="button" disabled>随机切片</button>
           <span class="inline-msg" id="push-msg"></span>
+        </div>
+        <div class="push-actions resume-row">
+          <label class="split-label">
+            断线重推：从偏移
+            <input id="resume-offset" data-testid="resume-offset" type="number" min="0" value="0" />
+            重推文本框内容（带 <code>?offset=</code>，重叠逐字节核对）
+          </label>
+          <button class="btn btn-success" id="push-resume-btn" data-testid="push-resume-btn" type="button" disabled>按偏移重推</button>
+          <button class="btn btn-ghost btn-sm" id="resume-fill-btn" type="button" disabled>填入已确认偏移</button>
         </div>
         <progress id="push-progress" value="0" max="100" hidden></progress>
       </div>
@@ -132,6 +142,7 @@
             <li>流中坏 UTF-8 或收尾时仍有未闭合 <code>&lt;ed&gt;</code>：整流作废，不产生合入。</li>
             <li>合入只校验本流改过的文件：与开流快照一致则原子写回；任一已变返回 <code>409</code> 并列出冲突文件，工作区保持原态。</li>
             <li>任意字节切分（含劈开多字节 UTF-8 与标签）与整块结果完全一致。</li>
+            <li>推字节支持 <code>?offset=N</code>：N 为请求体首字节在流中的位置；不带则照旧追加。重叠部分逐字节核对后跳过，<strong>409</strong>（offset_mismatch / offset_ahead / offset_too_old）时流状态不变并回带已确认偏移；可重推起点不早于最近 1 MiB。原请求悬挂时重发秒回，旧请求迟到字节不再生效。</li>
           </ul>
         </div>
       </details>

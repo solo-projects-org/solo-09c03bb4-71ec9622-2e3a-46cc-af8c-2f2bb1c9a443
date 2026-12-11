@@ -20,7 +20,12 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .stream import StreamClosed, StreamManager
+from .stream import (
+    OffsetConflict,
+    PushBusy,
+    StreamClosed,
+    StreamManager,
+)
 from .workspace import Workspace, WorkspaceError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -55,7 +60,7 @@ API_INDEX = {
         {"method": "GET", "path": "/api/streams", "desc": "recent streams"},
         {"method": "GET", "path": "/api/streams/{id}", "desc": "query in-flight status/counters"},
         {"method": "GET", "path": "/api/streams/{id}/items?limit=&offset=&tail=1", "desc": "paginated item log"},
-        {"method": "POST", "path": "/api/streams/{id}/push", "desc": "push raw bytes (octet-stream) or JSON {chunk|data|text}"},
+        {"method": "POST", "path": "/api/streams/{id}/push?offset=N", "desc": "push raw bytes (octet-stream) or JSON {chunk|data|text}; optional offset = stream position of the first body byte (resumable resend); without it the bytes are appended as before"},
         {"method": "POST", "path": "/api/streams/{id}/finish", "desc": "finish; JSON {action:'merge'|'cancel'} (default merge)"},
         {"method": "POST", "path": "/api/streams/{id}/merge", "desc": "finish with merge"},
         {"method": "POST", "path": "/api/streams/{id}/cancel", "desc": "finish with cancel"},
@@ -70,11 +75,13 @@ API_INDEX = {
     ],
     "status_codes": {
         "200": "ok (merge/cancel result in body.status)",
-        "400": "bad request / invalid path / bad UTF-8",
+        "400": "bad request / invalid path / bad UTF-8 / malformed offset",
         "404": "unknown stream or file",
         "409": "merge conflict; body.conflicts lists changed files; workspace untouched",
+        "409_push": "resumable push rejected: offset_mismatch / offset_ahead / offset_too_old; body includes confirmed_offset and min_resumable_offset; stream state unchanged",
         "413": "file or body too large",
         "422": "stream voided (bad_utf8 / unclosed_ed)",
+        "503": "push lock busy; retry from confirmed_offset",
     },
 }
 
@@ -230,7 +237,10 @@ def make_handler(app: App):
                         return
                     remaining = size
                     while remaining > 0:
-                        chunk = self.rfile.read(min(65536, remaining))
+                        # read1: one raw read at most, so bytes already in the
+                        # socket buffer are delivered even when the peer then
+                        # stalls mid-request (the resumable-push case).
+                        chunk = self.rfile.read1(min(65536, remaining))
                         if not chunk:
                             return
                         yield chunk
@@ -242,7 +252,11 @@ def make_handler(app: App):
                 except ValueError:
                     n = 0
                 while n > 0:
-                    chunk = self.rfile.read(min(65536, n))
+                    # Plain read() would block until 64 KiB arrive or EOF, so a
+                    # half-delivered, then stalled body would never reach the
+                    # session.  read1 returns whatever the socket holds now and
+                    # the outer loop keeps framing by Content-Length.
+                    chunk = self.rfile.read1(min(65536, n))
                     if not chunk:
                         break
                     yield chunk
@@ -511,9 +525,10 @@ def make_handler(app: App):
 
         def _stream_post(self, sid: str, action: str) -> None:
             sess = self._resolve_stream(sid)
+            _path, query = self._path_query()
 
             if action in ("push", "push-bytes", "chunks", "chunk", "bytes", "append", "feed"):
-                return self._handle_push(sess)
+                return self._handle_push(sess, query)
 
             if action in ("merge", "commit", "apply"):
                 status, body = sess.finish("merge")
@@ -563,7 +578,27 @@ def make_handler(app: App):
 
             self.send_error_json(404, "not_found", "unknown stream action: %s" % action)
 
-        def _handle_push(self, sess) -> None:
+        @staticmethod
+        def _parse_offset(query: Dict):
+            """Return None when absent, the int offset otherwise (400 on bad)."""
+            raw = query.get("offset")
+            if not raw:
+                return None
+            raw = raw[0].strip()
+            if raw == "":
+                return None
+            try:
+                value = int(raw)
+            except ValueError as exc:
+                raise WorkspaceError(400, "bad_offset",
+                                     "offset must be a non-negative integer: %r" % raw) from exc
+            if value < 0:
+                raise WorkspaceError(400, "bad_offset",
+                                     "offset must be a non-negative integer: %d" % value)
+            return value
+
+        def _handle_push(self, sess, query: Dict) -> None:
+            offset = self._parse_offset(query)
             ctype = self.headers.get("Content-Type", "") or ""
             if "application/json" in ctype:
                 raw = self._read_full()
@@ -590,19 +625,56 @@ def make_handler(app: App):
                     else:
                         raise WorkspaceError(400, "bad_request",
                                              "push JSON needs string 'chunk'")
+                # JSON bodies are already fully buffered, so an offset conflict
+                # leaves the stream untouched.
                 try:
-                    sess.push(data)
+                    attempt = sess.begin_push(offset)
+                    sess.feed_push(attempt, data)
+                except OffsetConflict as exc:
+                    return self.send_error_json(
+                        409, exc.code, exc.message, exc.extra())
+                except PushBusy as exc:
+                    return self.send_error_json(503, "push_busy", str(exc), sess.snapshot())
                 except StreamClosed as exc:
                     raise WorkspaceError(409, "stream_closed", str(exc)) from exc
                 return self.send_json(200, sess.snapshot())
 
             # Raw byte stream: feed fixed-size blocks straight into the
-            # parser so a 16 MiB push never lives whole in memory.
+            # parser so a 16 MiB push never lives whole in memory.  An offset
+            # resend reuses the confirmed overlap after a byte-exact replay
+            # check; a conflict must still drain this HTTP body so the
+            # keep-alive connection stays usable.
             try:
-                for chunk in self._body_chunks():
-                    sess.push(chunk)
+                attempt = sess.begin_push(offset)
+            except OffsetConflict as exc:
+                self._drain_body()
+                return self.send_error_json(409, exc.code, exc.message, exc.extra())
+            except PushBusy as exc:
+                self._drain_body()
+                return self.send_error_json(503, "push_busy", str(exc), sess.snapshot())
+            except StreamClosed as exc:
+                self._drain_body()
+                raise WorkspaceError(409, "stream_closed", str(exc)) from exc
+
+            conflict: Optional[OffsetConflict] = None
+            try:
+                chunks = self._body_chunks()
+                for chunk in chunks:
+                    try:
+                        sess.feed_push(attempt, chunk)
+                    except OffsetConflict as exc:
+                        # Verified-before-append semantics: nothing from this
+                        # request took effect.  Keep draining the SAME body
+                        # generator so the keep-alive socket stays aligned.
+                        conflict = exc
+                        for rest in chunks:
+                            pass
+                        break
             except StreamClosed as exc:
                 raise WorkspaceError(409, "stream_closed", str(exc)) from exc
+            if conflict is not None:
+                return self.send_error_json(
+                    409, conflict.code, conflict.message, conflict.extra())
             self.send_json(200, sess.snapshot())
 
         # ----------------------------------------------------------- errors

@@ -6,6 +6,7 @@ against a running server:  BASE_URL=http://127.0.0.1:8080 python3 scripts/selfte
 """
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = os.environ.get("BASE_URL", "").rstrip("/")
@@ -91,10 +93,13 @@ def open_stream():
     return body["id"]
 
 
-def push(sid, data):
+def push(sid, data, offset=None):
     if isinstance(data, str):
         data = data.encode("utf-8")
-    return j("POST", "/api/streams/%s/push" % sid, raw=data)
+    path = "/api/streams/%s/push" % sid
+    if offset is not None:
+        path += "?offset=%d" % offset
+    return j("POST", path, raw=data)
 
 
 def finish(sid, action="merge"):
@@ -134,6 +139,7 @@ def main():
         test_conflict_409()
         test_validation_reasons()
         test_aliases_and_concurrency()
+        test_resumable_push_offset()
         test_metrics()
     finally:
         if proc is not None:
@@ -454,6 +460,224 @@ def test_aliases_and_concurrency():
     check("unknown stream 404", st == 404, st)
     st, body = j("GET", "/api/streams")
     check("stream list endpoint", st == 200 and "streams" in body, st)
+
+
+def test_resumable_push_offset():
+    print("\n[10] resumable push (?offset=) semantics")
+
+    # ---- (a) the exact spec worked example -------------------------------
+    put_file("a", "x")
+    sid = open_stream()
+    full = "说明<ed><p>a</p><o>x</o><n>xx</n></ed>".encode("utf-8")
+    check("spec stream byte length 40", len(full) == 40, len(full))
+    # first request: offset=0, only the prefix "说明<ed>"
+    st, body = push(sid, full[:4], offset=0)
+    check("spec prefix push 200", st == 200, (st, body))
+    check("spec confirmed_offset == 4", body.get("confirmed_offset") == 4, body.get("confirmed_offset"))
+    # resend from byte 4 (inside the 3-byte UTF-8 sequence of 明) with the
+    # rest of the whole stream
+    st, body = push(sid, full[4:], offset=4)
+    check("spec resend push 200", st == 200, (st, body))
+    check("spec final confirmed_offset == 40", body.get("confirmed_offset") == 40
+          and body.get("bytes_received") == 40, body)
+    check("spec explain bytes == 6", body.get("explain_bytes") == 6, body.get("explain_bytes"))
+    check("spec one ok block", body.get("blocks") == 1 and body.get("items_ok") == 1, body)
+    check("spec no fatal across mid-character resend", body.get("fatal") is None, body.get("fatal"))
+    check("spec min_resumable_offset exposed", body.get("min_resumable_offset") == 0
+          and body.get("replay_window_bytes") == 1048576, body)
+    st, m = finish(sid)
+    check("spec merge 200", st == 200 and m.get("status") == "merged", (st, m))
+    st, txt = get_raw("a")
+    check("spec file a == xx", st == 200 and txt == b"xx", (st, txt))
+
+    # ---- (b) equivalence: resend overlap vs one-shot, every boundary -----
+    seed = "前缀 pre <beta> post TOKEN tail 结尾"
+    put_file("r1", seed)
+    put_file("r2", seed)
+    payload = (
+        "说明文字 << 散落 < "
+        + ed("r1", "&lt;beta&gt;", "[B]").decode()
+        + " 中间 "
+        + ed("r1", "TOKEN", "T!").decode()
+        + " 尾部"
+    ).encode("utf-8")
+    ref_payload = payload.replace(b"r1", b"r2")
+
+    s_ref = open_stream()
+    st, b_ref = push(s_ref, payload)
+    check("ref one-shot ok", st == 200 and b_ref.get("items_ok") == 2, (st, b_ref))
+    st, m_ref = finish(s_ref)
+    check("ref merge ok", st == 200, m_ref)
+
+    # try resend cut points across the whole payload (covers multibyte chars,
+    # tag interiors, and the boundary between two <ed> blocks)
+    cuts = list(range(0, len(ref_payload), max(1, len(ref_payload) // 24))) + [len(ref_payload) - 1]
+    for cut in cuts:
+        s = open_stream()
+        st, _ = push(s, ref_payload[:cut])
+        if st != 200:
+            check("resend prefix at %d" % cut, False, st); continue
+        # resend the WHOLE stream from offset=cut (overlap + remainder)
+        st, b2 = push(s, ref_payload[cut:], offset=cut)
+        if st != 200 or b2.get("confirmed_offset") != len(ref_payload):
+            check("resend whole-from %d" % cut, False, (st, b2)); continue
+        same = (b2.get("explain_bytes") == m_ref.get("explain_bytes")
+                and b2.get("blocks") == m_ref.get("blocks")
+                and b2.get("items_ok") == m_ref.get("items_ok")
+                and b2.get("items_rejected") == m_ref.get("items_rejected")
+                and b2.get("fatal") is None)
+        check("resend equivalence cut=%d" % cut, same, {
+            "got": {k: b2.get(k) for k in ("explain_bytes", "blocks", "items_ok", "items_rejected", "fatal")},
+            "ref": {k: m_ref.get(k) for k in ("explain_bytes", "blocks", "items_ok", "items_rejected")}})
+        st, mm = finish(s)
+        if st != 200 or mm.get("status") != "merged":
+            check("resend merge cut=%d" % cut, False, (st, mm)); continue
+        st, got = get_raw("r2")
+        # r2 was edited by this stream; compare against r1's merged content
+        st, want = get_raw("r1")
+        check("resend file identical cut=%d" % cut, got == want, (got, want))
+        # restore r2 for the next iteration
+        put_file("r2", seed)
+
+    # ---- (c) 409: overlapping content mismatch, state unchanged ---------
+    put_file("mm", "needle-in-haystack")
+    s = open_stream()
+    setup = b"prefix-bytes-" + ed("mm", "needle", "NEEDLE")
+    st, _ = push(s, setup)
+    check("mismatch setup push", st == 200, st)
+    n_conf = len(setup)
+    bad = b"prefix-BYTES-rest"  # uppercase differs at offset 7
+    st, body = push(s, bad, offset=0)
+    check("mismatch -> 409 offset_mismatch", st == 409 and body.get("error") == "offset_mismatch",
+          (st, body))
+    check("mismatch 409 carries confirmed offset",
+          body.get("confirmed_offset") == n_conf and body.get("min_resumable_offset") == 0, body)
+    st, stt = j("GET", "/api/streams/%s" % s)
+    check("mismatch left state unchanged", stt.get("confirmed_offset") == n_conf
+          and stt.get("bytes_received") == n_conf and stt.get("blocks") == 1, stt)
+    # a correct resend at the confirmed offset still appends normally
+    st, body = push(s, b"-more", offset=n_conf)
+    check("append after rejected resend works",
+          st == 200 and body.get("confirmed_offset") == n_conf + 5, (st, body))
+    j("POST", "/api/streams/%s/cancel" % s, body={})
+
+    # ---- (d) 409: offset beyond confirmed length -------------------------
+    s = open_stream()
+    push(s, b"twelve bytes")  # 12 confirmed
+    st, body = push(s, b"x", offset=13)
+    check("ahead -> 409 offset_ahead", st == 409 and body.get("error") == "offset_ahead", (st, body))
+    check("ahead 409 names confirmed=12", body.get("confirmed_offset") == 12, body)
+    st, body = push(s, b"!", offset=12)
+    check("exact-tip append ok", st == 200 and body.get("confirmed_offset") == 13, (st, body))
+    j("POST", "/api/streams/%s/cancel" % s, body={})
+
+    # ---- (e) 409: offset older than the retained 1 MiB -------------------
+    s = open_stream()
+    big = b"q" * (1048576 + 256)
+    st, body = push(s, big)
+    check("1MiB+ push accepted", st == 200 and body.get("confirmed_offset") == len(big), (st, body))
+    st, body = push(s, b"q", offset=0)
+    check("too-old -> 409 offset_too_old", st == 409 and body.get("error") == "offset_too_old",
+          (st, body))
+    check("too-old gives resumable floor",
+          body.get("min_resumable_offset") == 256 and body.get("confirmed_offset") == len(big), body)
+    st, body = push(s, b"q" * 16, offset=256)
+    check("resend at window floor ok", st == 200 and body.get("confirmed_offset") == len(big), (st, body))
+    st, body = push(s, b"tail", offset=len(big))
+    check("append beyond 1MiB ok", st == 200 and body.get("confirmed_offset") == len(big) + 4, (st, body))
+    j("POST", "/api/streams/%s/cancel" % s, body={})
+
+    # ---- (f) malformed offset -> 400 -------------------------------------
+    s = open_stream()
+    st, body = j("POST", "/api/streams/%s/push?offset=abc" % s, raw=b"x")
+    check("non-numeric offset 400", st == 400 and body.get("error") == "bad_offset", (st, body))
+    st, body = j("POST", "/api/streams/%s/push?offset=-3" % s, raw=b"x")
+    check("negative offset 400", st == 400 and body.get("error") == "bad_offset", (st, body))
+    j("POST", "/api/streams/%s/cancel" % s, body={})
+
+    # ---- (g) JSON push also honors offset -------------------------------
+    s = open_stream()
+    st, body = j("POST", "/api/streams/%s/push" % s, body={"chunk": "abcdef"})
+    check("json push ok", st == 200 and body.get("confirmed_offset") == 6, (st, body))
+    st, body = j("POST", "/api/streams/%s/push?offset=3" % s, body={"chunk": "defGH"})
+    check("json resend overlap skipped", st == 200 and body.get("confirmed_offset") == 8, (st, body))
+    st, body = j("POST", "/api/streams/%s/push?offset=0" % s, body={"chunk": "XXX"})
+    check("json mismatch 409", st == 409 and body.get("error") == "offset_mismatch", (st, body))
+    st, stt = j("GET", "/api/streams/%s" % s)
+    check("json mismatch leaves state unchanged", stt.get("confirmed_offset") == 8, stt)
+    j("POST", "/api/streams/%s/cancel" % s, body={})
+
+    # ---- (h) hanging original request: resend within 1s, no double effect
+    test_hanging_resend()
+
+    # ---- (i) status query exposes the confirmed offset ------------------
+    s = open_stream()
+    push(s, b"some bytes for the ring")
+    st, stt = j("GET", "/api/streams/%s" % s)
+    check("status exposes confirmed offset", st == 200 and stt.get("confirmed_offset") == 23, stt)
+    j("POST", "/api/streams/%s/cancel" % s, body={})
+
+
+def test_hanging_resend():
+    parts = urlsplit(BASE)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or 80
+    put_file("hang-a", "x")  # dedicated file: o="x" is unique here
+    sid = open_stream()
+    payload = ("说明<ed><p>hang-a</p><o>x</o><n>xx</n></ed>").encode("utf-8")
+
+    # 1) open the slow (original) request on a dedicated socket/thread
+    slow_sock = socket.create_connection((host, port), timeout=8)
+    slow_sock.settimeout(8)
+    slow_sock.sendall(
+        ("POST /api/streams/%s/push?offset=0 HTTP/1.1\r\nHost: %s:%d\r\n"
+         "Content-Type: application/octet-stream\r\nContent-Length: %d\r\n"
+         "Connection: keep-alive\r\n\r\n" % (sid, host, port, len(payload))).encode()
+    )
+    slow_sock.sendall(payload[:4])  # 4 confirmed bytes, then the socket stalls
+
+    # Wait until the server has actually consumed those 4 bytes (they may sit
+    # in the kernel receive queue for a moment under load).
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        st, stt = j("GET", "/api/streams/%s" % sid)
+        if st == 200 and stt.get("confirmed_offset") >= 4:
+            break
+        time.sleep(0.02)
+    st, stt = j("GET", "/api/streams/%s" % sid)
+    check("hanging original confirmed its prefix", stt.get("confirmed_offset") == 4, stt)
+
+    # 2) resend from offset 4 on another connection; must return within 1s
+    t0 = time.time()
+    st, txt = push(sid, payload[4:], offset=4)
+    elapsed = time.time() - t0
+    check("resend while original hangs returns 200", st == 200, (st, txt))
+    check("resend latency <= 1s (got %.2fs)" % elapsed, elapsed <= 1.0, elapsed)
+    check("resend confirmed full length once", txt and txt.get("confirmed_offset") == len(payload), txt)
+    check("resend explain 6 / one ok", txt and txt.get("explain_bytes") == 6
+          and txt.get("items_ok") == 1 and txt.get("fatal") is None, txt)
+
+    # 3) the original request then delivers its remaining bytes: they must
+    #    not take effect a second time (epoch was superseded).
+    try:
+        slow_sock.sendall(payload[4:])
+    except OSError:
+        pass  # server may already have abandoned this stalled request
+    time.sleep(0.3)
+    st, stt = j("GET", "/api/streams/%s" % sid)
+    check("late bytes of stale request ignored", stt.get("confirmed_offset") == len(payload)
+          and stt.get("bytes_received") == len(payload)
+          and stt.get("blocks") == 1 and stt.get("items_ok") == 1, stt)
+    slow_sock.close()
+
+    # 4) another resend overlapping the confirmed window still verifies fine
+    st, body = push(sid, payload[10:], offset=10)
+    check("second resend overlap verified", st == 200 and body.get("confirmed_offset") == len(payload),
+          (st, body))
+    st, m = finish(sid)
+    check("hanging-resend stream merges", st == 200 and m.get("status") == "merged", (st, m))
+    st, txt = get_raw("hang-a")
+    check("hanging-resend file hang-a == xx", txt == b"xx", (st, txt))
 
 
 def test_metrics():

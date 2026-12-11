@@ -210,6 +210,8 @@ function setStreamControls(open) {
   $("push-whole-btn").disabled = !open || state.pushing;
   $("push-split-btn").disabled = !open || state.pushing;
   $("push-random-btn").disabled = !open || state.pushing;
+  $("push-resume-btn").disabled = !open || state.pushing;
+  $("resume-fill-btn").disabled = !state.streamId || state.pushing;
 }
 
 function renderStatus(s) {
@@ -220,6 +222,11 @@ function renderStatus(s) {
   pill.className = "status-pill status-" + s.status;
 
   $("stat-bytes").textContent = s.bytes_received.toLocaleString();
+  const confirmed = s.confirmed_offset != null ? s.confirmed_offset : s.bytes_received;
+  const minResume = s.min_resumable_offset != null ? s.min_resumable_offset : 0;
+  const confirmedEl = $("stat-confirmed");
+  confirmedEl.textContent = confirmed.toLocaleString();
+  confirmedEl.title = "可重推起点 ≥ " + minResume + "（保留最近 1 MiB 重叠窗口）";
   $("stat-explain").textContent = s.explain_bytes.toLocaleString();
   $("stat-blocks").textContent = s.blocks.toLocaleString();
   $("stat-ok").textContent = s.items_ok.toLocaleString();
@@ -395,14 +402,64 @@ async function pushBytes(mode) {
     await pollStatus();
     await refreshItems();
   } catch (e) {
-    const m = e.body && e.body.message ? e.body.message : e.status;
-    setMsg($("push-msg"), "推送失败: " + m, "err");
-    if (e.status === 409) { await pollStatus(); }
+    reportPushError(e);
   } finally {
     state.pushing = false;
     prog.hidden = true;
     setStreamControls(state.streamStatus === "open");
   }
+}
+
+async function resumeFromOffset() {
+  if (!state.streamId || state.pushing) return;
+  const text = $("stream-payload").value;
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length === 0) { setMsg($("push-msg"), "没有可推送的字节", "err"); return; }
+  const offset = parseInt($("resume-offset").value || "0", 10);
+  if (!Number.isInteger(offset) || offset < 0) {
+    setMsg($("push-msg"), "偏移必须是非负整数", "err");
+    return;
+  }
+  state.pushing = true;
+  setStreamControls(true);
+  const prog = $("push-progress");
+  prog.hidden = false;
+  prog.max = 1;
+  prog.value = 0;
+  setMsg($("push-msg"), "按 offset=" + offset + " 重推 " + bytes.length + " 字节（重叠核对，新字节只生效一次）…");
+  try {
+    const body = await api("/api/streams/" + state.streamId + "/push?offset=" + offset, {
+      method: "POST",
+      body: bytes,
+      headers: { "Content-Type": "application/octet-stream" },
+    });
+    prog.value = 1;
+    setMsg($("push-msg"),
+      "重推完成：已确认偏移 " + body.confirmed_offset + "（请求体 " + bytes.length + " 字节，重叠已跳过）", "ok");
+    await pollStatus();
+    await refreshItems();
+  } catch (e) {
+    reportPushError(e);
+  } finally {
+    state.pushing = false;
+    prog.hidden = true;
+    setStreamControls(state.streamStatus === "open");
+  }
+}
+
+function reportPushError(e) {
+  const b = e.body || {};
+  const m = b.message ? b.message : e.status;
+  if (e.status === 409 && b.confirmed_offset != null) {
+    setMsg($("push-msg"),
+      "推送被拒(409 " + (b.error || "conflict") + ")：流状态不变；已确认偏移=" + b.confirmed_offset +
+      "，可重推起点=" + b.min_resumable_offset + " — " + m, "err");
+    const inp = $("resume-offset");
+    if (inp) inp.value = String(b.min_resumable_offset != null ? b.min_resumable_offset : b.confirmed_offset);
+  } else {
+    setMsg($("push-msg"), "推送失败: " + m, "err");
+  }
+  if (e.status === 409) { pollStatus(); }
 }
 
 function randomSlices(bytes) {
@@ -577,6 +634,12 @@ function init() {
   $("push-whole-btn").addEventListener("click", () => pushBytes("whole"));
   $("push-split-btn").addEventListener("click", () => pushBytes("split"));
   $("push-random-btn").addEventListener("click", () => pushBytes("random"));
+  $("push-resume-btn").addEventListener("click", resumeFromOffset);
+  $("resume-fill-btn").addEventListener("click", () => {
+    const el = $("stat-confirmed");
+    const v = el ? parseInt(el.textContent.replace(/[^0-9]/g, ""), 10) : 0;
+    $("resume-offset").value = String(v || 0);
+  });
 
   $("example-btn").addEventListener("click", loadExample);
 

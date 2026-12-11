@@ -109,12 +109,29 @@ def build_stream_payload(stream_idx):
     return bytes(out)
 
 
-def push_in_chunks(base, sid, payload, chunk=64 * 1024):
-    for off in range(0, len(payload), chunk):
-        st, txt = http("POST", "%s/api/streams/%s/push" % (base, sid),
-                       data=payload[off:off + chunk], timeout=120)
+def push_in_chunks(base, sid, payload, chunk=64 * 1024, resend=False):
+    """Stream the payload.  With resend=True, every other request is a
+    resumable resend (?offset=) that replays an overlapping 64 KiB prefix and
+    must not change the final confirmed length."""
+    off = 0
+    expect_confirmed = 0
+    while off < len(payload):
+        seg = payload[off:off + chunk]
+        if resend and off > 0:
+            back = min(off, 64 * 1024)
+            seg = payload[off - back:off + chunk]
+            url = "%s/api/streams/%s/push?offset=%d" % (base, sid, off - back)
+        else:
+            url = "%s/api/streams/%s/push" % (base, sid)
+        st, txt = http("POST", url, data=seg, timeout=120)
         if st != 200:
             raise RuntimeError("push failed at %d: %s %r" % (off, st, txt[:300]))
+        off += chunk
+        expect_confirmed = min(off, len(payload))
+        got = json.loads(txt).get("confirmed_offset")
+        if got != expect_confirmed:
+            raise RuntimeError("confirmed offset drift at %d: got %s want %d"
+                               % (off, got, expect_confirmed))
 
 
 def main():
@@ -176,7 +193,9 @@ def main():
                 sid = json.loads(txt)["id"]
                 barrier.wait()
                 payload = build_stream_payload(idx)
-                push_in_chunks(base, sid, payload)
+                # Half the routes exercise the resumable ?offset= resend path
+                # (with overlapping replays) under full concurrent load.
+                push_in_chunks(base, sid, payload, resend=(idx % 2 == 0))
                 st, txt = http("GET", "%s/api/streams/%s" % (base, sid), timeout=30)
                 status = json.loads(txt)
                 # cancel to release the snapshot (memory test is about push)

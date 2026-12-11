@@ -24,9 +24,65 @@ RECENT_RING = 100
 ITEMS_INLINE_LIMIT = 2000
 DEFAULT_TTL_SECONDS = 3600
 
+# Resumable pushes may only restart inside the most recent REPLAY_WINDOW bytes
+# of the confirmed stream.  The replay window lives in a per-session file
+# (sparse, pread/pwrite ring) so that 16 concurrent 16 MiB streams keep a flat
+# RSS instead of holding 16 MiB of replay bytes on the Python heap.
+REPLAY_WINDOW = 1 * 1024 * 1024
+# Bounded wait for the session lock on a resend.  Critical sections only do
+# bounded parser/ring work and never block on socket I/O, so this is the
+# documented "resend returns within 1 second" ceiling.
+PUSH_LOCK_TIMEOUT = 1.0
+
 
 class StreamClosed(Exception):
     pass
+
+
+class OffsetConflict(Exception):
+    """A resumable push cannot be accepted (HTTP 409); stream state is intact."""
+
+    def __init__(self, code: str, message: str, *, request_offset: Optional[int] = None,
+                 confirmed_offset: int = 0, min_resumable_offset: int = 0):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.request_offset = request_offset
+        self.confirmed_offset = confirmed_offset
+        self.min_resumable_offset = min_resumable_offset
+
+    def extra(self) -> Dict:
+        return {
+            "request_offset": self.request_offset,
+            "confirmed_offset": self.confirmed_offset,
+            "confirmedOffset": self.confirmed_offset,
+            "min_resumable_offset": self.min_resumable_offset,
+            "minResumableOffset": self.min_resumable_offset,
+            "replay_window_bytes": REPLAY_WINDOW,
+        }
+
+
+class PushBusy(Exception):
+    """The session lock could not be acquired within the push timeout."""
+
+
+class PushAttempt:
+    """Bookkeeping for one in-flight push request.
+
+    ``offset`` is the absolute stream position of request byte 0; ``pos`` is
+    how many request bytes have already been consumed.  An attempt becomes
+    ``stale`` as soon as a newer push on the same stream starts, in which case
+    every byte it still delivers is drained without taking effect.
+    """
+
+    __slots__ = ("epoch", "offset", "pos", "stale", "failed")
+
+    def __init__(self, epoch: int, offset: int):
+        self.epoch = epoch
+        self.offset = offset
+        self.pos = 0
+        self.stale = False
+        self.failed = False
 
 
 class Session:
@@ -55,6 +111,17 @@ class Session:
         self.items_rejected = 0
         self.bad_blocks = 0
         self.last_push_explain_delta = 0
+
+        # Resumable-push machinery.  ``confirmed_offset`` always equals the
+        # number of unique stream bytes that have actually taken effect
+        # (== bytes_received); a resend with ?offset=N reuses bytes
+        # [N, confirmed_offset) after a byte-exact check against the replay
+        # ring before any of its new bytes take effect.
+        self.confirmed_offset = 0
+        self._push_epoch = 0
+        self._active_epoch = 0
+        self._ring_fp = None  # lazily opened file-backed 1 MiB replay ring
+        self._ring_path = root / "replay.ring"
 
         self.touched: set[str] = set()
         self.conflicts: List[Dict] = []
@@ -91,29 +158,210 @@ class Session:
 
     # -------------------------------------------------------------- push
     def push(self, data: bytes) -> Dict:
-        with self.lock:
+        """Backward-compatible plain append (no offset query parameter)."""
+        attempt = self.begin_push(offset=None)
+        self.feed_push(attempt, data)
+        return self.snapshot()
+
+    def min_resumable_offset(self) -> int:
+        """Smallest offset that still has replay bytes available."""
+        return max(0, self.confirmed_offset - REPLAY_WINDOW)
+
+    def begin_push(self, offset: Optional[int]) -> PushAttempt:
+        """Register a new push request and supersede any in-flight one.
+
+        ``offset=None`` (or equal to the confirmed offset) is a plain append.
+        Raises :class:`OffsetConflict` (HTTP 409, state untouched) when the
+        offset is beyond the confirmed length or older than the retained 1 MiB
+        window.  A stale in-flight request is revoked immediately; this call
+        never waits on a peer's socket I/O, so a resend returns promptly.
+        """
+        if not self.lock.acquire(timeout=PUSH_LOCK_TIMEOUT):
+            raise PushBusy("stream push lock busy")
+        try:
             if self.status != "open":
                 raise StreamClosed("stream %s is %s" % (self.id, self.status))
-            self.bytes_received += len(data)
+            if offset is None:
+                offset = self.confirmed_offset
+            if offset < 0:
+                raise OffsetConflict(
+                    "bad_offset", "offset must be non-negative",
+                    request_offset=offset,
+                    confirmed_offset=self.confirmed_offset,
+                    min_resumable_offset=self.min_resumable_offset(),
+                )
+            if offset > self.confirmed_offset:
+                raise OffsetConflict(
+                    "offset_ahead",
+                    "offset %d is beyond confirmed offset %d"
+                    % (offset, self.confirmed_offset),
+                    request_offset=offset,
+                    confirmed_offset=self.confirmed_offset,
+                    min_resumable_offset=self.min_resumable_offset(),
+                )
+            if offset < self.min_resumable_offset():
+                raise OffsetConflict(
+                    "offset_too_old",
+                    "offset %d is older than the retained %d byte window"
+                    % (offset, REPLAY_WINDOW),
+                    request_offset=offset,
+                    confirmed_offset=self.confirmed_offset,
+                    min_resumable_offset=self.min_resumable_offset(),
+                )
+            self._push_epoch += 1
+            epoch = self._push_epoch
+            self._active_epoch = epoch
+            return PushAttempt(epoch, offset)
+        finally:
+            self.lock.release()
 
-            if self._utf8_ok:
+    def feed_push(self, attempt: PushAttempt, data: bytes) -> None:
+        """Hand one HTTP body chunk to a registered push attempt.
+
+        Overlapping bytes (request positions below the confirmed offset) are
+        compared byte-for-byte with the replay ring and skipped; new bytes are
+        appended exactly once.  A mismatching overlap raises
+        :class:`OffsetConflict` *before* any new byte takes effect, so the
+        stream state is unchanged.  Stale attempts (superseded by a resend)
+        are drained without effect.
+        """
+        if not data:
+            return
+        if attempt.stale or attempt.failed:
+            attempt.pos += len(data)
+            return
+        # Blocking acquire is safe: the lock is never held across socket I/O,
+        # only across bounded parser/ring work.  The 1-second resend guarantee
+        # comes from begin_push revoking the old epoch without waiting here.
+        with self.lock:
+            if attempt.epoch != self._active_epoch:
+                attempt.stale = True
+                attempt.pos += len(data)
+                return
+            if self.status != "open":
+                # Stream ended while this body was in flight; drop the rest.
+                attempt.stale = True
+                attempt.pos += len(data)
+                return
+
+            req_pos = attempt.pos
+            abs_pos = attempt.offset + req_pos
+            data_start = 0
+
+            # 1) overlap with the confirmed prefix: verify then skip.
+            if abs_pos < self.confirmed_offset:
+                overlap = min(len(data), self.confirmed_offset - abs_pos)
                 try:
-                    self._utf8_decoder.decode(data)
-                except UnicodeDecodeError:
-                    # Latch the stream-level fatal; the stream is voided at
-                    # finish (spec: 坏UTF-8 收尾作废).
-                    self.fatal = "bad_utf8"
-                    self._utf8_ok = False
+                    expected = self._ring_read(abs_pos, overlap)
+                except OSError as exc:
+                    raise OffsetConflict(
+                        "replay_unavailable",
+                        "replay bytes unavailable: %s" % exc,
+                        request_offset=attempt.offset,
+                        confirmed_offset=self.confirmed_offset,
+                        min_resumable_offset=self.min_resumable_offset(),
+                    ) from exc
+                if expected != data[:overlap]:
+                    attempt.failed = True
+                    raise OffsetConflict(
+                        "offset_mismatch",
+                        "overlapping bytes do not match the confirmed stream",
+                        request_offset=attempt.offset,
+                        confirmed_offset=self.confirmed_offset,
+                        min_resumable_offset=self.min_resumable_offset(),
+                    )
+                data_start = overlap
+                abs_pos += overlap
 
-            explain_before = self.parser.explain_bytes
-            events = self.parser.feed(data)
-            self.last_push_explain_delta = self.parser.explain_bytes - explain_before
+            # 2) fresh bytes beyond the confirmed offset: accept once.
+            if data_start < len(data):
+                fresh = data[data_start:]
+                self._append_confirmed(fresh)
 
-            for kind, payload in events:
-                self._handle_event(kind, payload)
+            attempt.pos = req_pos + len(data)
 
-            self.updated_at = time.time()
-            return self.snapshot_locked()
+    def _append_confirmed(self, data: bytes) -> None:
+        """Append genuinely new stream bytes and drive the parser.  Lock held."""
+        self.bytes_received += len(data)
+        self.confirmed_offset = self.bytes_received
+
+        if self._utf8_ok:
+            try:
+                self._utf8_decoder.decode(data)
+            except UnicodeDecodeError:
+                # Latch the stream-level fatal; the stream is voided at
+                # finish (spec: 坏UTF-8 收尾作废).
+                self.fatal = "bad_utf8"
+                self._utf8_ok = False
+
+        explain_before = self.parser.explain_bytes
+        events = self.parser.feed(data)
+        self.last_push_explain_delta = self.parser.explain_bytes - explain_before
+
+        for kind, payload in events:
+            self._handle_event(kind, payload)
+
+        self._ring_write(self.confirmed_offset, data)
+        self.updated_at = time.time()
+
+    # ------------------------------------------------------- replay ring
+    def _ensure_ring(self):
+        if self._ring_fp is None:
+            # Low-level fd + os.pread/os.pwrite keeps the ring position-free
+            # (no shared seek cursor) and avoids page-cache bytes entering the
+            # Python heap.
+            fd = os.open(self._ring_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                os.ftruncate(fd, REPLAY_WINDOW)
+            except OSError:
+                pass
+            self._ring_fp = fd
+        return self._ring_fp
+
+    def close_ring_fd(self) -> None:
+        if self._ring_fp is not None:
+            try:
+                os.close(self._ring_fp)
+            except OSError:
+                pass
+            self._ring_fp = None
+
+    def _ring_write(self, confirmed_after: int, data: bytes) -> None:
+        """Store the newest bytes in the modulo ring.  Lock held."""
+        fd = self._ensure_ring()
+        start = confirmed_after - len(data)
+        # Chunks are <= 64 KiB here, so every write crosses the wrap at most
+        # once; guard generically anyway.
+        pos = start % REPLAY_WINDOW
+        view = memoryview(data)
+        while view:
+            take = min(len(view), REPLAY_WINDOW - pos)
+            os.pwrite(fd, bytes(view[:take]), pos)
+            view = view[take:]
+            pos = (pos + take) % REPLAY_WINDOW
+
+    def _ring_read(self, abs_pos: int, length: int) -> bytes:
+        """Read retained bytes [abs_pos, abs_pos+length) from the ring."""
+        fd = self._ensure_ring()
+        out = bytearray()
+        pos = abs_pos % REPLAY_WINDOW
+        remaining = length
+        while remaining:
+            take = min(remaining, REPLAY_WINDOW - pos)
+            chunk = os.pread(fd, take, pos)
+            if len(chunk) != take:
+                raise OSError("short replay read at %d" % pos)
+            out.extend(chunk)
+            remaining -= take
+            pos = (pos + take) % REPLAY_WINDOW
+        return bytes(out)
+
+    def close_ring(self) -> None:
+        self.close_ring_fd()
+        try:
+            self._ring_path.unlink()
+        except OSError:
+            pass
 
     def _handle_event(self, kind: str, payload: object) -> None:
         self.blocks += 1
@@ -243,6 +491,11 @@ class Session:
             "updated_at": self.updated_at,
             "bytes_received": self.bytes_received,
             "bytesReceived": self.bytes_received,
+            "confirmed_offset": self.confirmed_offset,
+            "confirmedOffset": self.confirmed_offset,
+            "min_resumable_offset": self.min_resumable_offset(),
+            "minResumableOffset": self.min_resumable_offset(),
+            "replay_window_bytes": REPLAY_WINDOW,
             "explain_bytes": self.parser.explain_bytes,
             "explainBytes": self.parser.explain_bytes,
             "last_push_explain_bytes": self.last_push_explain_delta,
@@ -421,6 +674,8 @@ class Session:
     def _release_snapshot(self) -> None:
         """Release the snapshot sandbox (结流释快照)."""
         shutil.rmtree(self.sandbox, ignore_errors=True)
+        # Replay bytes are only needed while the stream is open.
+        self.close_ring()
 
 
 class StreamManager:
@@ -502,6 +757,7 @@ class StreamManager:
                         s = self.sessions.pop(sid, None)
                         if s is not None:
                             s.close_items()
+                            s.close_ring()
                             shutil.rmtree(s.root, ignore_errors=True)
             except Exception:  # noqa: BLE001 - reaper must never die
                 pass
